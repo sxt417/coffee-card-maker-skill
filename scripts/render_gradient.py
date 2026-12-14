@@ -13,6 +13,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from font_pair import Face, Pair, resolve_pair
+from flow import render_flow, evaluate_flow
+from diffusion import render_diffusion, PROFILES, LIGHT_FIELDS, DEFAULT_PROFILE
+from color_space import (hex_to_srgb, srgb_to_linear, linear_srgb_to_oklab, oklab_to_linear_srgb,
+                         linear_to_srgb, srgb_to_hex)
 from resolve_flavor_colors import build_indexes, resolve_one
 
 try:
@@ -97,6 +102,8 @@ def parse_args() -> argparse.Namespace:
         "--template-style", choices=("classic", "info_panel"), default="classic",
         help="版式：classic 原有居中文字卡 / info_panel 上文下图信息模版",
     )
+    parser.add_argument("--font-profile", choices=("auto", "portable", "legacy"), default="auto",
+                        help="默认使用推荐字体，portable 固定内置搭配，legacy 沿用以前的字型")
     parser.add_argument("--country", help="info_panel 必填；国家/国家地区名称，使用粗体显示")
     parser.add_argument("--processing-label", help="info_panel 可选；左下角处理法显示文案")
     parser.add_argument("--processing-icon", help="info_panel 可选；覆盖内置处理法图标的 PNG 文件")
@@ -108,6 +115,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, help="构图种子；省略时随机生成")
     parser.add_argument("--width", type=int, default=1080)
     parser.add_argument("--height", type=int, default=1440)
+    parser.add_argument("--pattern", choices=("auto","diffuse","drift","bloom"), default=None,
+                        help="默认柔焦雾染 diffuse，兼容原雾染 drift 和绽放 bloom")
+    parser.add_argument("--diffusion-profile", choices=("auto", *PROFILES), default=None,
+                        help="默认 384 层叠渐变，自由构图。--seed 0 使用原版 384 构图；auto 在 036、037、038、040 中选择")
     parser.add_argument("--grain", type=float, default=0.024)
     parser.add_argument(
         "--visual-intensity",
@@ -117,9 +128,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--gradient-style",
-        choices=("semantic_fields", "airy_mesh"),
-        default="semantic_fields",
-        help="渐变风格：semantic_fields 语义色域 / airy_mesh 高明度空气网格，默认 semantic_fields",
+        choices=("flow", "semantic_fields", "airy_mesh"),
+        default="flow",
+        help="默认 flow 流动混色，兼容 semantic_fields / airy_mesh",
     )
     parser.add_argument(
         "--floral-treatment",
@@ -240,6 +251,8 @@ def draw_tracked_centered(
     y: float,
     font: ImageFont.FreeTypeFont,
     spacing: float,
+    ink: str = "#FFFFFF",
+    optical_height: float | None = None,
 ) -> None:
     x = center_x - tracked_width(draw, text, font, spacing) / 2
     parts = text.split("|")
@@ -249,18 +262,27 @@ def draw_tracked_centered(
     # capitals, lowercase letters and descenders visibly jump vertically.
     ascent, _ = font.getmetrics()
     baseline_y = y + ascent
+    if optical_height is not None:
+        center = y + optical_height / 2
+        _, top, _, bottom = draw.textbbox((0, 0), text.replace("|", ""), font=font, anchor="ls")
+        baseline_y = round(center - (top + bottom) / 2)
     for part_index, part in enumerate(parts):
         for char_index, char in enumerate(part):
             glyph_x = x + draw.textlength(part[:char_index], font=font) + spacing * char_index
-            draw.text((glyph_x, baseline_y), char, font=font, fill="#FFFFFF", anchor="ls")
+            if optical_height is not None:
+                # Include the incoming pair kerning in the current glyph's position.
+                glyph_x = (x + draw.textlength(part[:char_index + 1], font=font)
+                           - draw.textlength(char, font=font) + spacing * char_index)
+            draw.text((glyph_x, baseline_y), char, font=font, fill=ink, anchor="ls")
         x += draw.textlength(part, font=font) + spacing * len(part)
         if part_index < len(parts) - 1:
             pipe_x = x + pipe_width / 2
-            draw.line(
-                (pipe_x, y + font.size * 0.26, pipe_x, y + font.size * 0.88),
-                fill="#FFFFFF",
-                width=max(1, round(font.size * 0.035)),
-            )
+            if optical_height is not None:
+                upper, lower = center - font.size * .30, center + font.size * .30
+            else:
+                upper, lower = y + font.size * .26, y + font.size * .88
+            draw.line((pipe_x, upper, pipe_x, lower), fill=ink,
+                      width=max(1, round(font.size * (.04 if optical_height else .035))))
             x += pipe_width + spacing
 
 
@@ -368,11 +390,15 @@ def wrap_cjk(
 
 def fit_coffee_name(
     draw: ImageDraw.ImageDraw, text: str, max_width: int, scale: float,
-    language: str, font_path: Path,
+    language: str, font_path: Path | Face,
 ) -> tuple[ImageFont.FreeTypeFont, list[str], float, float]:
     for size in range(round(72 * scale), round(52 * scale) - 1, -max(1, round(2 * scale))):
-        font = load_required_font(font_path, size, language, "coffee")
-        spacing = -0.02 * size
+        if isinstance(font_path, Face):
+            font = font_path.load(size)
+            spacing = (.026 if language == "zh" else .001) * size
+        else:
+            font = load_required_font(font_path, size, language, "coffee")
+            spacing = -0.02 * size
         lines = (wrap_cjk if language == "zh" else wrap_words)(draw, text, font, spacing, max_width)
         if lines and len(lines) <= 6:
             return font, lines, spacing, size * 1.15
@@ -381,11 +407,15 @@ def fit_coffee_name(
 
 def fit_flavor_lines(
     draw: ImageDraw.ImageDraw, flavors: list[str], max_width: int, scale: float,
-    language: str, font_path: Path,
+    language: str, font_path: Path | Face,
 ) -> tuple[ImageFont.FreeTypeFont, list[str], float, float]:
     for size in range(round(38 * scale), round(28 * scale) - 1, -max(1, round(scale))):
-        font = load_required_font(font_path, size, language, "flavor")
-        spacing = -0.01 * size
+        if isinstance(font_path, Face):
+            font = font_path.load(size)
+            spacing = (.024 if language == "zh" else .006) * size
+        else:
+            font = load_required_font(font_path, size, language, "flavor")
+            spacing = -0.01 * size
         one_line = " | ".join(flavors)
         if tracked_width(draw, one_line, font, spacing) <= max_width:
             return font, [one_line], spacing, size * 1.35
@@ -401,13 +431,22 @@ def fit_flavor_lines(
     raise ValueError("风味文字在最小字号下仍无法放入两行安全区域；不得裁切、拆词或生成第三行")
 
 
+def gradient_ink(image: Image.Image) -> str:
+    """Keep both text blocks white unless the whole gradient is very pale."""
+    thumbnail = image.resize((72, 96), Image.Resampling.BOX)
+    linear = srgb_to_linear(np.asarray(thumbnail, dtype=np.float32) / 255)
+    low, median = np.percentile(linear @ [0.2126, 0.7152, 0.0722], (10, 50))
+    return "#000000" if median >= 0.69 and low >= 0.60 else "#FFFFFF"
+
+
 def add_typography(
     image: Image.Image,
     coffee_name: str,
     display_flavors: list[str],
     language: str,
-    coffee_font_path: Path,
-    flavor_font_path: Path,
+    coffee_font_path: Path | Face,
+    flavor_font_path: Path | Face,
+    adaptive: bool = False,
 ) -> dict[str, Any]:
     width, height = image.size
     scale = width / 1080
@@ -420,22 +459,26 @@ def add_typography(
         draw, coffee_name.strip(), max_width, scale, language, coffee_font_path
     )
     title_y = height * 0.45 - title_line_height * len(title_lines) / 2
+    title_ink = gradient_ink(image) if adaptive else "#FFFFFF"
     for index, line in enumerate(title_lines):
-        draw_tracked_centered(draw, line, width / 2, title_y + index * title_line_height, title_font, title_spacing)
+        draw_tracked_centered(draw, line, width / 2, title_y + index * title_line_height, title_font, title_spacing, title_ink,
+                              title_line_height if isinstance(coffee_font_path, Face) else None)
 
     flavor_font, flavor_lines, flavor_spacing, flavor_line_height = fit_flavor_lines(
         draw, display_flavors, max_width, scale, language, flavor_font_path
     )
     flavor_y = height - bottom_padding - flavor_line_height * len(flavor_lines)
+    flavor_ink = title_ink
     for index, line in enumerate(flavor_lines):
-        draw_tracked_centered(draw, line, width / 2, flavor_y + index * flavor_line_height, flavor_font, flavor_spacing)
+        draw_tracked_centered(draw, line, width / 2, flavor_y + index * flavor_line_height, flavor_font, flavor_spacing, flavor_ink,
+                              flavor_line_height if isinstance(flavor_font_path, Face) else None)
 
     return {
         "coffee_name": {
-            "text": coffee_name.strip(),
+            "text": coffee_name.strip(), "ink": title_ink,
             "font_family": title_font.getname()[0],
-            "font_weight": title_font.getname()[1],
-            "font_file": str(coffee_font_path),
+            "font_weight": coffee_font_path.style if isinstance(coffee_font_path, Face) else title_font.getname()[1],
+            "font_file": str(title_font.path),
             "font_size": title_font.size, "lines": title_lines, "center_y_ratio": 0.45,
             "line_break_policy": "semantic_units_no_split",
             "protected_terms": [
@@ -445,9 +488,9 @@ def add_typography(
         },
         "display_flavors": {
             "items": display_flavors,
-            "font_family": flavor_font.getname()[0],
-            "font_weight": flavor_font.getname()[1],
-            "font_file": str(flavor_font_path),
+            "font_family": flavor_font.getname()[0], "ink": flavor_ink,
+            "font_weight": flavor_font_path.style if isinstance(flavor_font_path, Face) else flavor_font.getname()[1],
+            "font_file": str(flavor_font.path),
             "font_size": flavor_font.size, "lines": flavor_lines, "bottom_padding": bottom_padding,
         },
         "language": language,
@@ -497,9 +540,13 @@ def contains_cjk(text: str) -> bool:
 
 
 def load_info_text_font(
-    path: Path, size: int, weight: int, text: str, language: str,
+    path: Path | Face, size: int, weight: int, text: str, language: str,
 ) -> ImageFont.FreeTypeFont:
-    """Use Noto Sans CJK SC throughout Chinese cards; keep Google Sans Code for English."""
+    """Use the chosen face for this role or the legacy template's validated font."""
+    if isinstance(path, Face):
+        if language == "en" and contains_cjk(text):
+            raise ValueError("英文版 info_panel 不得包含未翻译的中文文字")
+        return path.load(size)
     if language == "zh":
         return load_chinese_panel_font(size, weight)[0]
     if contains_cjk(text):
@@ -509,7 +556,7 @@ def load_info_text_font(
 
 def split_info_lines(
     draw: ImageDraw.ImageDraw, text: str, max_width: float,
-    font_path: Path, size: int, weight: int, language: str, max_lines: int,
+    font_path: Path | Face, size: int, weight: int, language: str, max_lines: int,
 ) -> tuple[ImageFont.FreeTypeFont, list[str]]:
     for candidate_size in range(size, max(24, round(size * 0.68)) - 1, -2):
         font = load_info_text_font(font_path, candidate_size, weight, text, language)
@@ -522,18 +569,19 @@ def split_info_lines(
 
 def fit_info_flavor_lines(
     draw: ImageDraw.ImageDraw, flavors: list[str], max_width: float,
-    font_path: Path, size: int, language: str,
+    font_path: Path | Face, size: int, language: str, *, enlarged: bool = True,
+    available_height: float = math.inf,
 ) -> tuple[ImageFont.FreeTypeFont, list[str]]:
-    """Prefer one line across the full title-column width before allowing a wrap."""
-    minimum_size = max(22, round(size * 0.72))
+    """Keep short notes on one line, and wrap longer lists before shrinking."""
+    minimum_size = max(1, round(size * 0.6)) if enlarged else max(22, round(size * 0.72))
+    single_min = max(minimum_size, round(size * 0.89)) if enlarged else minimum_size
     one_line = " | ".join(flavors)
-    for candidate_size in range(size, minimum_size - 1, -1):
+    for candidate_size in range(size, single_min - 1, -1):
         font = load_info_text_font(font_path, candidate_size, 400, " ".join(flavors), language)
         if draw.textlength(one_line, font=font) <= max_width:
             return font, [one_line]
 
-    # Only wrap after the complete flavor string has failed at every allowed
-    # single-line size. Break exclusively between flavor items.
+    # Balance whole items and leave clearance below long multi-line names.
     for candidate_size in range(size, minimum_size - 1, -1):
         font = load_info_text_font(font_path, candidate_size, 400, " ".join(flavors), language)
         candidates: list[tuple[float, list[str]]] = []
@@ -541,6 +589,11 @@ def fit_info_flavor_lines(
             lines = [" | ".join(flavors[:split_at]), " | ".join(flavors[split_at:])]
             widths = [draw.textlength(line, font=font) for line in lines]
             if max(widths) <= max_width:
+                if enlarged:
+                    first_top = draw.textbbox((0, 0), lines[0], font=font)[1]
+                    last_bottom = draw.textbbox((0, 0), lines[1], font=font)[3]
+                    if last_bottom - first_top + 1.35 * candidate_size > available_height:
+                        continue
                 candidates.append((abs(widths[0] - widths[1]), lines))
         if candidates:
             return font, min(candidates, key=lambda item: item[0])[1]
@@ -633,7 +686,8 @@ def fit_country_inline_name(
 def add_info_panel_typography(
     image: Image.Image, coffee_name: str, display_flavors: list[str], language: str,
     country: str, processing_key: str, processing_label: str | None,
-    processing_icon: str | None, template_font_path: Path,
+    processing_icon: str | None, template_font_path: Path, *, enlarged: bool = True,
+    pair: Pair | None = None,
 ) -> dict[str, Any]:
     """Overlay the reference's 31.25% white information panel above the semantic gradient."""
     width, height = image.size
@@ -648,14 +702,17 @@ def add_info_panel_typography(
     title_x, title_y = 600 * scale, 56 * scale
     title_width = 550 * scale
     display_coffee_name, country_removed = strip_leading_country(coffee_name, country)
+    title_face = pair.title if pair else template_font_path
+    country_face = pair.country if pair else template_font_path
+    notes_face = pair.note if pair else template_font_path
     title_flow = None
     wrapper = wrap_cjk if language == "zh" else wrap_words
     for candidate_size in range(round(52 * scale), round(40 * scale) - 1, -2):
         candidate_name_font = load_info_text_font(
-            template_font_path, candidate_size, 400, display_coffee_name, language
+            title_face, candidate_size, 400, display_coffee_name, language
         )
         candidate_country_font = load_info_text_font(
-            template_font_path, candidate_size, 700, country.strip(), language
+            country_face, candidate_size, 700, country.strip(), language
         )
         candidate_inline, candidate_remaining = fit_country_inline_name(
             draw, country.strip(), display_coffee_name,
@@ -676,11 +733,11 @@ def add_info_panel_typography(
 
     if title_flow is None:
         name_font, name_lines = split_info_lines(
-            draw, display_coffee_name, title_width, template_font_path,
+            draw, display_coffee_name, title_width, title_face,
             round(52 * scale), 400, language, 3,
         )
         country_font = load_info_text_font(
-            template_font_path, name_font.size, 700, country.strip(), language
+            country_face, name_font.size, 700, country.strip(), language
         )
         inline_name, remaining_name = "", display_coffee_name
     else:
@@ -714,15 +771,21 @@ def add_info_panel_typography(
     ]
 
     label = processing_display_label(processing_key, processing_label, language)
-    label_font = load_info_text_font(template_font_path, round(45 * scale), 400, label, language)
+    label_font = load_info_text_font(notes_face, round(45 * scale), 400, label, language)
     label_position = (50 * scale, 403 * scale)
     draw.text(label_position, label, font=label_font, fill="#000000")
     label_visual_bottom = draw.textbbox(label_position, label, font=label_font)[3]
 
+    title_bottom = draw.textbbox(
+        (title_x, title_y + len(name_lines) * title_line_advance),
+        visible_title_lines[-1], font=name_font,
+    )[3]
     flavor_font, flavor_lines = fit_info_flavor_lines(
-        draw, display_flavors, title_width, template_font_path, round(29 * scale), language
+        draw, display_flavors, title_width, notes_face,
+        round((40 if enlarged else 29) * scale), language, enlarged=enlarged,
+        available_height=label_visual_bottom - title_bottom - 18 * scale,
     )
-    flavor_line_advance = 44 * scale
+    flavor_line_advance = 1.35 * flavor_font.size if enlarged else 44 * scale
     last_flavor_bbox = draw.textbbox((0, 0), flavor_lines[-1], font=flavor_font)
     last_flavor_y = label_visual_bottom - last_flavor_bbox[3]
     flavor_y = last_flavor_y - (len(flavor_lines) - 1) * flavor_line_advance
@@ -737,7 +800,7 @@ def add_info_panel_typography(
         "text_inset": 50 * scale, "right_text_column": {"x": title_x, "width": title_width},
         "country": {
             "text": country.strip(), "font": country_font.getname()[0],
-            "weight": ("700" if language == "en" else country_font.getname()[1]),
+            "weight": pair.country.style if pair else ("700" if language == "en" else country_font.getname()[1]),
             "font_size": country_font.size, "position": [title_x, title_y],
             "inline_name": inline_name or None,
         },
@@ -745,7 +808,7 @@ def add_info_panel_typography(
             "input_text": coffee_name.strip(), "text": display_coffee_name,
             "country_prefix_removed": country_removed,
             "font": name_font.getname()[0],
-            "weight": ("400" if language == "en" else name_font.getname()[1]),
+            "weight": pair.title.style if pair else ("400" if language == "en" else name_font.getname()[1]),
             "font_size": name_font.size,
             "lines": ([inline_name] if inline_name else []) + name_lines,
             "visible_title_lines": visible_title_lines,
@@ -754,7 +817,7 @@ def add_info_panel_typography(
         },
         "display_flavors": {
             "items": display_flavors, "font": flavor_font.getname()[0],
-            "weight": ("400" if language == "en" else flavor_font.getname()[1]),
+            "weight": pair.note.style if pair else ("400" if language == "en" else flavor_font.getname()[1]),
             "font_size": flavor_font.size,
             "lines": flavor_lines, "positions": flavor_positions,
             "available_width": title_width,
@@ -765,19 +828,21 @@ def add_info_panel_typography(
         "processing": {
             "key": processing_key, "label": label, "icon": icon_source,
             "font": label_font.getname()[0],
-            "weight": ("400" if language == "en" else label_font.getname()[1]),
+            "weight": pair.note.style if pair else ("400" if language == "en" else label_font.getname()[1]),
             "font_size": label_font.size,
             "visual_bottom": label_visual_bottom,
         },
-        "font_files": (
+        "font_files": ({"country": str(country_font.path), "coffee_name": str(name_font.path),
+                        "processing": str(label_font.path), "display_flavors": str(flavor_font.path)}
+                       if pair else (
             {
                 "regular": str(BUNDLED_FONTS[("zh", "coffee")]),
                 "bold": str(BUNDLED_CHINESE_BOLD_FONT),
             }
             if language == "zh"
             else {"regular_and_bold_variable": str(template_font_path)}
-        ),
-        "font_policy": (
+        )),
+        "font_policy": pair.profile if pair else (
             "all_chinese_text_uses_noto_sans_cjk_sc"
             if language == "zh"
             else "all_english_text_uses_google_sans_code"
@@ -1198,55 +1263,6 @@ def select_composition(
         "selection_scores": {key: round(value, 6) for key, value in scores.items()},
         "hierarchy": hierarchy,
     }
-
-
-def hex_to_srgb(hex_value: str) -> np.ndarray:
-    return np.array([int(hex_value[i : i + 2], 16) / 255.0 for i in (1, 3, 5)], dtype=np.float32)
-
-
-def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
-    return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
-
-
-def linear_to_srgb(rgb: np.ndarray) -> np.ndarray:
-    return np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.maximum(rgb, 0) ** (1 / 2.4) - 0.055)
-
-
-def linear_srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
-    r, g, b = np.moveaxis(rgb, -1, 0)
-    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
-    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
-    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
-    l_, m_, s_ = np.cbrt(np.maximum(l, 0)), np.cbrt(np.maximum(m, 0)), np.cbrt(np.maximum(s, 0))
-    return np.stack(
-        [
-            0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
-            1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
-            0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
-        ],
-        axis=-1,
-    )
-
-
-def oklab_to_linear_srgb(lab: np.ndarray) -> np.ndarray:
-    L, a, b = np.moveaxis(lab, -1, 0)
-    l_ = L + 0.3963377774 * a + 0.2158037573 * b
-    m_ = L - 0.1055613458 * a - 0.0638541728 * b
-    s_ = L - 0.0894841775 * a - 1.2914855480 * b
-    l, m, s = l_**3, m_**3, s_**3
-    return np.stack(
-        [
-            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
-        ],
-        axis=-1,
-    )
-
-
-def srgb_to_hex(rgb: np.ndarray) -> str:
-    channels = np.uint8(np.clip(rgb, 0.0, 1.0) * 255.0 + 0.5)
-    return "#" + "".join(f"{int(channel):02X}" for channel in channels)
 
 
 def apply_chromatic_system(
@@ -1968,7 +1984,13 @@ def render(
         breathing_color = np.sum(source_highlights * weights[:, None], axis=0)
         breathing_color[0] = float(np.clip(breathing_color[0] + 0.075, 0.89, 0.95))
         breathing_color[1:3] *= 0.28
-        base_mix = float(np.mean(airy_config.get("base_highlight_blend", [0.26, 0.38])))
+        # Keep the high-key atmosphere without bleaching the flavor fields. The
+        # reference look still has a readable saturated ridge and edge planes.
+        base_mix = float(np.clip(
+            np.mean(airy_config.get("base_highlight_blend", [0.26, 0.38])) * 0.72,
+            0.20,
+            0.28,
+        ))
         canvas_lab = canvas_lab * (1.0 - base_mix) + breathing_color * base_mix
 
         # Establish a few readable edge-entering color planes. They are deliberately
@@ -1977,8 +1999,11 @@ def render(
             (-0.12, 0.22), (0.98, 0.16), (-0.10, 0.86), (1.06, 0.78)
         ]
         position_shift = int(rng.integers(0, len(edge_positions)))
-        for field_index in range(min(len(palette), 4)):
-            cx, cy = edge_positions[(field_index + position_shift) % len(edge_positions)]
+        plane_flavor_indices = list(range(1, min(len(palette), 5)))
+        if not plane_flavor_indices:
+            plane_flavor_indices = [0]
+        for plane_index, field_index in enumerate(plane_flavor_indices):
+            cx, cy = edge_positions[(plane_index + position_shift) % len(edge_positions)]
             cx += rng.uniform(-0.08, 0.08)
             cy += rng.uniform(-0.08, 0.08)
             plane = elliptical_field(
@@ -1998,10 +2023,10 @@ def render(
                 srgb_to_linear(hex_to_srgb(palette[field_index]["palette"]["body"]))
             )
             highlight_color = source_highlights[field_index]
-            plane_color = body_color * 0.82 + highlight_color * 0.18
+            plane_color = body_color * 0.94 + highlight_color * 0.06
             relative_weight = float(weights[field_index] / max_weight)
-            plane_strength = 0.44 + 0.28 * math.sqrt(relative_weight)
-            plane_alpha = np.clip(plane * plane_strength, 0.0, 0.74)[..., None]
+            plane_strength = 0.64 + 0.22 * math.sqrt(relative_weight)
+            plane_alpha = np.clip(plane * plane_strength, 0.0, 0.86)[..., None]
             canvas_lab = canvas_lab * (1.0 - plane_alpha) + plane_color * plane_alpha
             airy_plane_records.append({
                 "field_index": field_index,
@@ -2010,6 +2035,52 @@ def render(
                 "edge_entering": True,
             })
 
+        # Add one broad, softly bending primary-flavor ridge. Several oversized,
+        # overlapping lobes create a continuous current rather than a distinct
+        # ribbon or a chain of radial spots.
+        ridge_points = [
+            (-0.10, 0.10),
+            (0.18, 0.25),
+            (0.48, 0.45),
+            (0.84, 0.68),
+        ]
+        if rng.random() < 0.5:
+            ridge_points = [(x, 1.0 - y) for x, y in ridge_points]
+        ridge = np.zeros((work_height, work_width), dtype=np.float32)
+        ridge_angle = rng.uniform(0.52, 0.78)
+        if ridge_points[0][1] > ridge_points[-1][1]:
+            ridge_angle *= -1.0
+        for point_index, (cx, cy) in enumerate(ridge_points):
+            ridge += elliptical_field(
+                Xw, Yw,
+                cx + rng.uniform(-0.035, 0.035),
+                cy + rng.uniform(-0.045, 0.045),
+                rng.uniform(0.22, 0.30),
+                rng.uniform(0.11, 0.16),
+                ridge_angle + rng.uniform(-0.16, 0.16),
+                rng.uniform(1.28, 1.68),
+            ) * (1.0 if point_index in (1, 2) else 0.78)
+        ridge = blur_motif_field(ridge, rng.uniform(0.10, 0.14))
+        ridge /= max(float(ridge.max()), 1e-6)
+        primary_body = linear_srgb_to_oklab(
+            srgb_to_linear(hex_to_srgb(palette[0]["palette"]["body"]))
+        )
+        primary_core = linear_srgb_to_oklab(
+            srgb_to_linear(hex_to_srgb(palette[0]["palette"]["core"]))
+        )
+        ridge_color = primary_body * 0.48 + primary_core * 0.42 + source_highlights[0] * 0.10
+        ridge_color[0] = float(np.clip(ridge_color[0], 0.62, 0.82))
+        ridge_color[1:3] *= 1.12
+        ridge_strength = rng.uniform(0.60, 0.72)
+        ridge_alpha = np.clip(ridge * ridge_strength, 0.0, 0.74)[..., None]
+        canvas_lab = canvas_lab * (1.0 - ridge_alpha) + ridge_color * ridge_alpha
+        airy_plane_records.append({
+            "field_index": 0,
+            "role": "flowing_primary_ridge",
+            "peak_opacity": round(float(ridge_strength), 4),
+            "edge_entering": True,
+        })
+
         breathing = elliptical_field(
             Xw, Yw,
             rng.uniform(0.34, 0.68), rng.uniform(0.34, 0.72),
@@ -2017,12 +2088,18 @@ def render(
             rng.uniform(-1.15, 1.15), rng.uniform(1.25, 1.75),
         )
         breathing = blur_motif_field(breathing, rng.uniform(0.12, 0.18))
-        breathing_alpha = np.clip(breathing * rng.uniform(0.38, 0.54), 0.0, 0.56)[..., None]
+        breathing_alpha = np.clip(breathing * rng.uniform(0.26, 0.38), 0.0, 0.42)[..., None]
         canvas_lab = canvas_lab * (1.0 - breathing_alpha) + breathing_color * breathing_alpha
+        # Let the primary current remain legible where the breathing field
+        # crosses it, as in the reference's warm band through a pale center.
+        ridge_restore_alpha = ridge_alpha * 0.52
+        canvas_lab = canvas_lab * (1.0 - ridge_restore_alpha) + ridge_color * ridge_restore_alpha
         breathing_area_ratio = float(np.mean(breathing > 0.58))
         breathing_center_strength = float(breathing[work_height // 2, work_width // 2])
-        canvas_lab[..., 0] = np.clip(canvas_lab[..., 0], 0.60, 0.94)
-        canvas_lab[..., 1:3] *= 0.92
+        # Lift lightness independently from chroma so the mesh remains airy
+        # without returning to a low-contrast white veil.
+        canvas_lab[..., 0] = np.clip(canvas_lab[..., 0] + 0.035, 0.61, 0.94)
+        canvas_lab[..., 1:3] *= 0.98
         # Semantic forms sit inside the airy field, after the atmosphere is established,
         # so floral contours remain discoverable instead of being washed away.
         if selected_motifs:
@@ -2302,10 +2379,26 @@ def main() -> int:
         # Keep semantic categories for palette resolution, but never render
         # petals, rings, ribbons, blobs, contours, or other graphic motifs.
         selected_motifs: list[dict[str, Any]] = []
-        requested_seed = args.seed if args.seed is not None else secrets.randbits(32)
+        if args.diffusion_profile is None:
+            diffuse = args.gradient_style == "flow" and args.pattern in (None, "auto", "diffuse")
+            args.diffusion_profile = DEFAULT_PROFILE if diffuse else "auto"
+        requested_seed = args.seed
+        if requested_seed is None:
+            if args.diffusion_profile == '384':
+                requested_seed = secrets.randbelow(0xffffffff) + 1
+            else:
+                requested_seed = 0 if args.diffusion_profile in LIGHT_FIELDS else secrets.randbits(32)
         flavor_hierarchy = resolve_flavor_hierarchy(
             flavors, base_palette, weights, composition_data
         )
+        explicit_legacy_font = (args.template_font if args.template_style == "info_panel"
+                                else args.coffee_font or args.flavor_font)
+        paired = args.font_profile == "portable" or (
+            args.font_profile == "auto" and args.gradient_style == "flow" and not explicit_legacy_font
+        )
+        if explicit_legacy_font and args.font_profile == "portable":
+            raise ValueError("portable 已指定内置搭配，不能同时指定旧版字体文件")
+        pair = resolve_pair(args.language, args.font_profile == "portable") if paired else None
         if args.template_style == "info_panel":
             if not args.country or not args.country.strip():
                 raise ValueError("info_panel 模版必须提供 --country")
@@ -2313,17 +2406,17 @@ def main() -> int:
                 raise ValueError("info_panel 模版必须提供 --processing-method")
             template_font_path = Path(args.template_font).expanduser() if args.template_font else BUNDLED_TEMPLATE_FONT
             # Validate the exact regular and bold faces before starting the render.
-            if args.language == "zh":
+            if not pair and args.language == "zh":
                 load_chinese_panel_font(32, 400)
                 load_chinese_panel_font(32, 700)
-            else:
+            elif not pair:
                 load_info_panel_font(template_font_path, 32, 400)
                 load_info_panel_font(template_font_path, 32, 700)
             coffee_font_path = flavor_font_path = None
         else:
             template_font_path = None
-            coffee_font_path = resolve_required_font(args.language, "coffee", args.coffee_font)
-            flavor_font_path = resolve_required_font(args.language, "flavor", args.flavor_font)
+            coffee_font_path = pair.title if pair else resolve_required_font(args.language, "coffee", args.coffee_font)
+            flavor_font_path = pair.note if pair else resolve_required_font(args.language, "flavor", args.flavor_font)
 
         output = Path(args.output).expanduser().resolve()
         if output.suffix.lower() != ".png":
@@ -2332,6 +2425,19 @@ def main() -> int:
 
         intensity_profile = INTENSITY_PROFILES[args.visual_intensity]
         gradient_style_config = semantic_data.get("gradient_styles", {}).get(args.gradient_style, {})
+        is_flow = args.gradient_style == "flow"
+        if args.width*4 != args.height*3 or args.width<300:
+            raise ValueError("画布需为 3:4，至少 300×400")
+        if is_flow:
+            if args.pattern in (None, "auto"):
+                args.pattern = "diffuse"
+            profile = load_json(SKILL_ROOT / "assets" / "reference-profile.json")
+            gradient_style_config = profile["intensity"][args.visual_intensity]
+            visible_height = args.height - (round(args.height*.3125) if args.template_style == "info_panel" else 0)
+        elif args.pattern not in (None, "auto"):
+            raise ValueError("--pattern 仅适用于 flow")
+        if args.diffusion_profile != 'auto' and args.pattern != "diffuse":
+            raise ValueError("--diffusion-profile 仅适用于柔焦雾染")
         safe_texture_mode = {
             "washed": "glass_diffusion",
             "honey": "liquid_glow",
@@ -2350,28 +2456,45 @@ def main() -> int:
         maximum_attempts = int(np.clip(args.max_quality_attempts, 1, 8))
         for attempt in range(maximum_attempts):
             composition_seed = (requested_seed + attempt * 0x9E3779B1) & 0xFFFFFFFF
-            composition = select_composition(
-                "neutral", palette, field_weights, flavor_hierarchy,
-                composition_data, composition_seed,
-            )
-            candidate, candidate_motifs, candidate_composition = render(
-                palette=palette,
-                weights=field_weights,
-                width=args.width,
-                height=args.height,
-                composition_seed=composition_seed,
-                grain_strength=float(np.clip(args.grain, 0.015, 0.045)),
-                processing_renderer=mood_renderer,
-                selected_motifs=selected_motifs,
-                motif_visibility=semantic_data.get("visibility", {}),
-                composition=composition,
-                intensity_profile=intensity_profile,
-                gradient_style=args.gradient_style,
-                gradient_style_config=gradient_style_config,
-            )
-            audit = evaluate_quality(
-                candidate, palette, candidate_composition, candidate_motifs
-            )
+            if is_flow:
+                grain = float(np.clip(args.grain,0,.06))*intensity_profile["grain"]
+                if args.pattern == "diffuse":
+                    candidate, candidate_motifs, candidate_composition = render_diffusion(
+                        palette, field_weights, args.width, visible_height, composition_seed,
+                        args.visual_intensity, mood_renderer, grain, args.diffusion_profile)
+                    gradient_style_config = {"profile":candidate_composition["profile"],
+                                             "selection":args.diffusion_profile,
+                                             "source":("assets/light-fields.json" if candidate_composition["profile"] in LIGHT_FIELDS
+                                                       else "assets/diffusion.json")}
+                else:
+                    candidate, candidate_motifs, candidate_composition = render_flow(
+                        palette, field_weights, args.width, visible_height, composition_seed,
+                        gradient_style_config, args.pattern, mood_renderer, grain)
+                composition = {"key":candidate_composition["pattern"], "requested_pattern":args.pattern}
+                audit = evaluate_flow(candidate, candidate_composition, gradient_style_config)
+            else:
+                composition = select_composition(
+                    "neutral", palette, field_weights, flavor_hierarchy,
+                    composition_data, composition_seed,
+                )
+                candidate, candidate_motifs, candidate_composition = render(
+                    palette=palette,
+                    weights=field_weights,
+                    width=args.width,
+                    height=args.height,
+                    composition_seed=composition_seed,
+                    grain_strength=float(np.clip(args.grain, 0.015, 0.045)),
+                    processing_renderer=mood_renderer,
+                    selected_motifs=selected_motifs,
+                    motif_visibility=semantic_data.get("visibility", {}),
+                    composition=composition,
+                    intensity_profile=intensity_profile,
+                    gradient_style=args.gradient_style,
+                    gradient_style_config=gradient_style_config,
+                )
+                audit = evaluate_quality(
+                    candidate, palette, candidate_composition, candidate_motifs
+                )
             audits.append({"attempt": attempt + 1, "seed": composition_seed, **audit})
             if audit["passed"]:
                 image = candidate
@@ -2381,10 +2504,14 @@ def main() -> int:
         if image is None:
             raise ValueError(f"自动质检连续 {maximum_attempts} 次未通过：{audits}")
         if args.template_style == "info_panel":
+            if is_flow:
+                background = image
+                image = Image.new("RGB", (args.width,args.height), "white")
+                image.paste(background, (0,args.height-visible_height))
             typography = add_info_panel_typography(
                 image, args.coffee_name, display_flavors, args.language,
                 args.country, processing_key, args.processing_label,
-                args.processing_icon, template_font_path,
+                args.processing_icon, template_font_path, enlarged=is_flow, pair=pair,
             )
         else:
             typography = add_typography(
@@ -2393,13 +2520,19 @@ def main() -> int:
                 display_flavors,
                 args.language,
                 coffee_font_path,
-                flavor_font_path,
+                flavor_font_path, adaptive=is_flow,
             )
+        typography["font_profile"] = pair.profile if pair else "legacy"
+        if pair:
+            typography["faces"] = {"coffee_name": pair.title.describe(),
+                                   "display_flavors": pair.note.describe()}
+            if args.template_style == "info_panel":
+                typography["faces"].update(country=pair.country.describe(), processing=pair.note.describe())
         image.save(output, format="PNG", optimize=args.optimize_png)
 
         palette_key_text = "|".join(item["normalized"] for item in semantic_palette)
         metadata = {
-            "version": "2.0.0",
+            "version": "3.0.0",
             "system_name": "Flavor Semantic Color Field",
             "highest_principle": semantic_data.get("highest_principle"),
             "palette_version": data.get("paletteVersion", "unknown"),
@@ -2413,6 +2546,8 @@ def main() -> int:
             "floral_treatment": "disabled",
             "default_weight_model": [0.42, 0.25, 0.16, 0.10, 0.07],
             "grain": args.grain,
+            **({"reference_count":len(PROFILES) if args.pattern=="diffuse" else profile["all"]["count"],
+                "effective_grain":float(np.clip(args.grain,0,.06))*intensity_profile["grain"]} if is_flow else {}),
             "flavor_semantic_color_field": {
                 "flavor_is_only_hue_source": True,
                 "processing": {
@@ -2428,7 +2563,7 @@ def main() -> int:
                 },
                 "semantic_shapes": {
                     "enabled": False,
-                    "policy": "pure_continuous_gradient_only",
+                    "policy": "abstract_light_surfaces" if is_flow else "pure_continuous_gradient_only",
                     "selected": [],
                     "visibility_diagnostics": [],
                 },
@@ -2453,7 +2588,7 @@ def main() -> int:
                     "parameters": gradient_style_config,
                 },
             },
-            "color_cleaning": {
+            "color_cleaning": {"enabled": True, "method": "OKLab highlight bridge and fixed-hue gamut compression"} if is_flow else {
                 "enabled": True,
                 "minimum_chroma_ratio": 0.68,
                 "minimum_source_chroma": 0.045,

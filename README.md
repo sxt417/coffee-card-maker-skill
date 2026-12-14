@@ -1,113 +1,58 @@
-# Coffee Card Maker 2.0
+# Coffee Card Maker 3.0
 
-将咖啡名称与按强弱排序的风味，转换为一张中文或英文的 3:4 感官色彩卡。
+输入豆名和按强弱排序的 2–8 个风味，生成一张 3:4 咖啡豆卡。每次输出一张 1080 × 1440 PNG 和一份记录配色、构图、字体及质检结果的 JSON。
 
-Coffee Card Maker 2.0 使用 **Flavor Semantic Color Field 2.0**：主风味决定画面的母色、最大面积和视觉重心，次要风味按权重衰减并融入连续色场。所有颜色都来自输入风味；处理法只克制地影响扩散和材质，不注入额外色相。
+| 沉浸式 · Classic | 上文下图 · Info panel |
+| :---: | :---: |
+| ![巴拿马波奎特瑰夏，中文沉浸式](examples/classic.png) | ![巴拿马波奎特瑰夏，中文上文下图](examples/info-panel.png) |
+| ![Boquete Geisha, classic](examples/classic-en.png) | ![Boquete Geisha, info panel](examples/info-panel-en.png) |
 
-它不是把每个风味画成独立光斑，也不绘制水果、花瓣、圆环或其他语义图形。最终画面由大面积、低频、宽过渡的纯渐变构成。
+这四张豆卡用同一组风味「玫瑰、橘子、蓝莓、柠檬」与相同的构图种子 `11`，方便对照两种版式和语言。
 
-## 两种模版
+## 3.0 的变化
 
-<p align="center">
-  <img src="examples/classic.png" width="42%" alt="沉浸式咖啡风味卡">
-  <img src="examples/info-panel.png" width="42%" alt="上文下图咖啡信息卡">
-</p>
+- **384 层叠渐变**。主风味决定主色，其他风味逐层融入。每次生成都会重新安排亮区、色块重心与流向。想保留同一构图时，复用 JSON 里的 `composition_seed`。
+- **九种构图**。可指定 036、037、038、040、191、211、212、384 或 421，也可选择原版雾染和绽放。[查看每种混色的特点](SKILL.md#风味与构图)
+- **中英文排版**。沉浸式优先用白字，整张渐变极浅时才用黑字。上文下图把处理法和风味放在同一白色信息区，1080 像素宽时风味默认字号为 36 像素，长列表按完整词组换行。
 
-- **沉浸式模版 `classic`**：渐变铺满画布，咖啡名称居中，风味位于底部。
-- **上文下图模版 `info_panel`**：顶部为白色信息区，展示国家、咖啡名称、处理法图标和风味；下方保留完整的风味语义渐变。
+## 安装与使用
 
-## 2.0 新能力
+下载包含 3.0 的分支 ZIP 并解压，将包含 `SKILL.md` 的目录命名为 `coffee-card-maker-skill-3-0`。将该目录放入 Codex 的 `~/.codex/skills/` 或 Claude Code 的 `~/.claude/skills/`。支持导入本地技能的客户端也可以直接导入这个目录。
 
-- 纯渐变模式：固定关闭语义图形、辅助母题和可辨识轮廓。
-- 风味三色板：每个风味解析为 `core / body / highlight`，并记录类别、权重与色彩语义。
-- 主次清晰：第一风味控制主色和 38%–48% 的目标面积，其余风味按顺序衰减。
-- 自动聚类：相近风味合并为 2–4 个主要大色域，避免多个独立圆形光斑。
-- 两种渐变风格：`semantic_fields` 保留清晰母色，`airy_mesh` 生成高明度、带呼吸区的空气网格。
-- 三档构图强度：`soft`、`balanced`、`expressive`。
-- 中英文排版：沉浸式与上文下图模版分别执行严格的字体、行距、安全边距和断句规则。
-- 自动质检：检查主风味面积、硬边、碎片、暗部、色彩连贯度与风味保真度，失败时更换 seed 重生。
-- 可追溯输出：每次同时生成 PNG 与同名 JSON 元数据。
-
-## 安装为 Codex Skill
+在技能目录内用 Python 3.10 或更高版本安装依赖，建议使用虚拟环境。
 
 ```bash
-git clone https://github.com/sxt417/coffee-card-maker-skill.git \
-  ~/.codex/skills/coffee-card-maker-skill-2-0
+python3 -m pip install -r requirements.txt
 ```
 
-在 Codex 中调用：
+在支持 Skill 的对话中试试这条指令。
 
-```text
-$coffee-card-maker-skill-2-0
-```
-
-如果没有指定模版，skill 会先询问选择“上文下图模版”还是“沉浸式模版”，再只追问所选模版缺失的必填信息。
+> 用 Coffee Card Maker 3.0 做一套巴拿马波奎特瑰夏的豆卡。水洗，风味从强到弱是玫瑰、橘子、蓝莓、柠檬。中英文各做沉浸式和上文下图两张，四张共用构图种子 11。
 
 ## 直接运行
 
-依赖 Python 3、NumPy 与 Pillow：
-
 ```bash
-python3 -m pip install numpy pillow
+python3 scripts/render_gradient.py \
+  --template-style info_panel --language zh \
+  --country 巴拿马 --coffee-name "波奎特 瑰夏" --processing-method washed \
+  --flavors "玫瑰,橘子,蓝莓,柠檬" --display-flavors "玫瑰,橘子,蓝莓,柠檬" \
+  --seed 11 --output out/boquete.png
 ```
 
-沉浸式英文示例：
+省略 `--seed 11` 即可尝试新的构图。英文版保留原始风味输入，使用 `--display-flavors` 指定英文译名。
 
 ```bash
 python3 scripts/render_gradient.py \
-  --template-style classic \
-  --language en \
-  --coffee-name "Ethiopia Yirgacheffe Washed" \
-  --flavors "Jasmine,Bergamot,Peach,Black Tea" \
-  --display-flavors "Jasmine,Bergamot,Peach,Black Tea" \
-  --visual-intensity balanced \
-  --gradient-style airy_mesh \
-  --output "coffee-card.png"
+  --template-style classic --language en \
+  --coffee-name "Panama Boquete Geisha" --processing-method washed \
+  --flavors "玫瑰,橘子,蓝莓,柠檬" --display-flavors "Rose,Orange,Blueberry,Lemon" \
+  --seed 11 --output out/boquete-en.png
 ```
 
-上文下图英文示例：
+## 字体和兼容性
 
-```bash
-python3 scripts/render_gradient.py \
-  --template-style info_panel \
-  --language en \
-  --country "China" \
-  --coffee-name "Yunnan Menghai Anaerobic Fermented Catimor" \
-  --processing-method "natural" \
-  --flavors "Blueberry,Raspberry,Strawberry Jam,Rose,Cocoa,Wine" \
-  --display-flavors "Blueberry,Raspberry,Strawberry Jam,Rose,Cocoa,Wine" \
-  --output "coffee-info-panel.png"
-```
+样张在 macOS 上使用宋体 SC 与资源圆体，英文使用 Baskerville 斜体与 Avenir Next Medium。系统字型不齐时会自动使用内置组合。跨设备制作同一套豆卡时，建议统一指定 `--font-profile portable`。
 
-中文版同样必须传入 `--display-flavors`。可追加 `--origin`、`--seed`、`--colors`、`--coffee-font`、`--flavor-font` 或 `--optimize-png`。
+仓库附带 Noto Serif SC、资源圆体、Libre Baskerville 和 Onest，见[字体许可文件](assets/fonts/licenses/)。系统字体、试用字体和 2.0 旧字库均未包含。复现 2.0 渐变时可以使用 `--gradient-style semantic_fields --font-profile portable`。若要完全沿用旧排版，请自行准备[旧版字体](references/visual-spec.md)。
 
-## 字体与授权
-
-公开仓库不分发字体二进制。请合法取得并放入 `assets/fonts/`，或通过命令行参数传入字体路径：
-
-- 沉浸式英文标题：PP Editorial New Regular
-- 沉浸式英文风味：Suisse Intl Trial Medium
-- 上文下图英文：Google Sans Code，国家使用 `700`，其余文字使用 `400`
-- 中文：思源黑体 `NotoSansCJKsc-Regular.otf`；国家强调使用 `NotoSansCJKsc-Bold.otf`
-
-渲染器会校验字体 family 与 weight；不匹配时终止，不使用系统字体兜底。请自行确认字体许可证覆盖你的使用场景。
-
-## 仓库结构
-
-```text
-coffee-card-maker-skill/
-├── SKILL.md
-├── agents/openai.yaml
-├── assets/
-│   ├── flavor-semantic-system.json
-│   ├── composition-system.json
-│   └── processing-icons/
-├── references/
-├── renderer/gradient-engine.md
-├── scripts/
-│   ├── render_gradient.py
-│   └── resolve_flavor_colors.py
-└── examples/
-```
-
-完整的模版问询、文字处理、风味语义、色彩保护、构图和验收规则见 [`SKILL.md`](SKILL.md)。
+[生成规则](SKILL.md) · [混色引擎](renderer/gradient-engine.md) · [2.0 源码](https://github.com/sxt417/coffee-card-maker-skill/tree/9500fef6dcf3c2667021b18e6355ba58348c801d)

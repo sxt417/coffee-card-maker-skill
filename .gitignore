@@ -2,9 +2,20 @@ __pycache__/
 *.py[cod]
 .DS_Store
 .venv/
+.env
+out/
+*.zip
 
-# Fonts are intentionally not distributed in this public repository.
-assets/fonts/
+# Only ship the four default OFL faces and their notices.
 *.otf
 *.ttf
 *.ttc
+assets/fonts/*
+!assets/fonts/NotoSerifSC.ttf
+!assets/fonts/ResourceHanRoundedCN-Medium.ttf
+!assets/fonts/LibreBaskerville-Italic.ttf
+!assets/fonts/Onest-Medium.ttf
+!assets/fonts/licenses/
+assets/fonts/licenses/*
+!assets/fonts/licenses/*-OFL.txt
+!assets/fonts/licenses/ResourceHanRounded-LICENSE.md
