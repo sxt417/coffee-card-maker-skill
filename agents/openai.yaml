@@ -1,5 +1,5 @@
 interface:
-  display_name: "Coffee Card Maker Skill 2.0"
-  short_description: "生成语义渐变咖啡卡，支持沉浸式与上文下图模版"
-  default_prompt: "使用 $coffee-card-maker-skill-2-0 生成 3:4 咖啡风味卡；如果我没有指定模版，请先询问选择上文下图模版还是沉浸式模版，再根据所选模版收集必要信息并生成。"
+  display_name: "Coffee Card Maker 3.0"
+  short_description: "默认用 384 层叠渐变按风味自由构图，支持九种构图、绽放与两种中英文模板"
+  default_prompt: "使用 $coffee-card-maker-skill-3-0 按风味强弱生成一张 3:4 的 384 层叠渐变咖啡卡，使用自由构图。"
   brand_color: "#D94C7D"
